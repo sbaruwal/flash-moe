@@ -5,7 +5,7 @@
 
 set -e
 
-EXPERTS_DIR="/Users/danielwoods/.cache/huggingface/hub/models--mlx-community--Qwen3.5-397B-A17B-4bit/snapshots/39159bd8aa74f5c8446d2b2dc584f62bb51cb0d3/packed_experts"
+EXPERTS_DIR="/Users/sbaruwal/.cache/huggingface/hub/models--mlx-community--Qwen3.5-35B-A3B-4bit/snapshots/1e20fd8d42056f870933bf98ca6211024744f7ec/packed_experts"
 SRC="$EXPERTS_DIR/layer_00.bin"
 WORKDIR="/tmp/apfs_compress_test"
 
