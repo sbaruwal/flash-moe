@@ -6100,6 +6100,19 @@ static int extract_max_tokens(const char *buf, int default_val) {
     return atoi(p + 1);
 }
 
+// Extract boolean "stream" from JSON body. Returns default_val if missing.
+static int extract_stream_flag(const char *buf, int default_val) {
+    const char *p = strstr(buf, "\"stream\"");
+    if (!p) return default_val;
+    p = strchr(p, ':');
+    if (!p) return default_val;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+    if (strncmp(p, "true", 4) == 0) return 1;
+    if (strncmp(p, "false", 5) == 0) return 0;
+    return default_val;
+}
+
 // Save a conversation turn to ~/.flash-moe/sessions/<session_id>.jsonl
 // Shared data store with the chat client.
 static void server_save_turn(const char *session_id, const char *role, const char *content) {
@@ -6401,7 +6414,7 @@ static void serve_loop(
         perror("listen"); close(server_fd); return;
     }
 
-    printf("[serve] Listening on http://0.0.0.0:%d\n", port);
+    printf("[serve] Listening on http://127.0.0.1:%d\n", port);
     printf("[serve] Endpoints: POST /v1/chat/completions, GET /v1/models, GET /health\n");
     fflush(stdout);
 
@@ -6411,6 +6424,7 @@ static void serve_loop(
     // Tokenize the system prompt and run it through all 40 layers.
     // Save the resulting KV cache + linear attention state as a snapshot.
     // On each request, restore the snapshot instead of re-prefilling.
+    double t_sys_cache = now_ms();
     fprintf(stderr, "[serve] Pre-caching system prompt...\n");
     PromptTokens *sys_pt = tokenize_chat_message("");  // empty user = just system prompt
     int sys_pos = 0;
@@ -6468,7 +6482,8 @@ static void serve_loop(
         if (sys_embed_batch) { free(sys_embed_batch); sys_embed_batch = NULL; }
         // Sync CPU state → GPU for delta-net
         sync_cpu_to_gpu_delta_state_serve(layer_states);
-        fprintf(stderr, "[serve] System prompt cached: %d tokens prefilled\n", sys_pos);
+        fprintf(stderr, "[serve] System prompt cached: %d tokens prefilled in %.0fms\n",
+            sys_pos, now_ms() - t_sys_cache);
     }
     free(sys_pt);
 
@@ -6599,10 +6614,11 @@ static void serve_loop(
             }
             body += 4;
 
-            // Extract session_id and max_tokens BEFORE content extraction
+            // Extract session_id, max_tokens, and stream flag BEFORE content extraction
             // (extract_last_content mutates the body buffer in place)
             int max_gen = extract_max_tokens(body, 8192);
             if (max_gen > 32768) max_gen = 32768;
+            int stream_response = extract_stream_flag(body, 1);
             char req_session_id[64] = {0};
             int has_session = extract_session_id(body, req_session_id, sizeof(req_session_id));
 
@@ -6623,8 +6639,10 @@ static void serve_loop(
             char request_id[64];
             snprintf(request_id, sizeof(request_id), "chatcmpl-%llu", ++req_counter);
 
-            fprintf(stderr, "[serve] %s content=%zu chars, max_tokens=%d, session=%s%s\n",
+            double t_request = now_ms();
+            fprintf(stderr, "[serve] %s content=%zu chars, max_tokens=%d, stream=%s, session=%s%s\n",
                     request_id, strlen(content), max_gen,
+                    stream_response ? "true" : "false",
                     has_session ? req_session_id : "(none)",
                     is_continuation ? " [CONTINUE]" : " [NEW]");
 
@@ -6710,16 +6728,19 @@ static void serve_loop(
             }
             if (g_cache_telemetry_enabled) cache_telemetry_reset();
 
-            // ---- Send SSE headers ----
-            http_write_str(client_fd, SSE_HEADERS);
-
-            if (sse_send_role(client_fd, request_id) < 0) { free(pt->ids); free(pt); free(reqbuf); close(client_fd); continue; }
-            if (sse_send_keepalive(client_fd) < 0) { free(pt->ids); free(pt); free(reqbuf); close(client_fd); continue; }
+            // ---- Send response headers ----
+            if (stream_response) {
+                http_write_str(client_fd, SSE_HEADERS);
+                if (sse_send_role(client_fd, request_id) < 0) { free(pt->ids); free(pt); free(reqbuf); close(client_fd); continue; }
+                if (sse_send_keepalive(client_fd) < 0) { free(pt->ids); free(pt); free(reqbuf); close(client_fd); continue; }
+                fprintf(stderr, "[serve] %s SSE stream opened in %.0fms\n", request_id, now_ms() - t_request);
+            }
 
             // ---- Batch prefill ----
             double t_prefill = now_ms();
             // Pre-embed all request tokens
             float *serve_embed_batch = NULL;
+            int prefill_client_disconnected = 0;
             if (pt->count > 1) {
                 serve_embed_batch = malloc((size_t)pt->count * cfg.hidden_dim * sizeof(float));
                 for (int i = 0; i < pt->count; i++) {
@@ -6731,7 +6752,7 @@ static void serve_loop(
                 cache_telemetry_note_token();
                 if (serve_embed_batch) {
                     memcpy(hidden, serve_embed_batch + (size_t)i * cfg.hidden_dim,
-                           cfg.hidden_dim * sizeof(float));
+                        cfg.hidden_dim * sizeof(float));
                 } else {
                     embed_lookup(wf, pt->ids[i], hidden);
                 }
@@ -6746,8 +6767,24 @@ static void serve_loop(
                 }
                 discard_deferred_experts();
                 pos++;
+
+                if (stream_response && ((i & 7) == 0)) {
+                    if (sse_send_keepalive(client_fd) < 0) {
+                        fprintf(stderr, "[serve] %s client disconnected during prefill keepalive\n", request_id);
+                        prefill_client_disconnected = 1;
+                        break;
+                    }
+                }
             }
             // Last prefill token: full completion (need hidden for logits)
+            if (prefill_client_disconnected) {
+                free(pt->ids);
+                free(pt);
+                free(reqbuf);
+                close(client_fd);
+                if (serve_embed_batch) { free(serve_embed_batch); serve_embed_batch = NULL; }
+                continue;
+            }
             {
                 cache_telemetry_note_token();
                 if (serve_embed_batch) {
@@ -6782,6 +6819,8 @@ static void serve_loop(
             }
             lm_head_forward(wf, hidden, logits);
             int next_token = cpu_argmax(logits, cfg.vocab_size);
+            fprintf(stderr, "[serve] %s first-token logits ready in %.0fms total (prefill %.0fms)\n",
+                    request_id, now_ms() - t_request, prefill_ms);
 
             // ---- Auto-regressive generation with SSE streaming ----
             if (g_pred_enabled) {
@@ -6794,7 +6833,7 @@ static void serve_loop(
             int think_tokens = 0;
             int client_alive = 1;
 
-            // Accumulate response for session persistence
+            // Accumulate response for session persistence and optional non-stream JSON response
             char *gen_response = calloc(1, 256 * 1024);
             int gen_resp_len = 0;
 
@@ -6839,7 +6878,10 @@ static void serve_loop(
                     gen_response[gen_resp_len] = 0;
                 }
 
-                if (tok_str && tok_str[0]) {
+                if (tok_str && tok_str[0] && stream_response) {
+                    if (gen_count == 0) {
+                        fprintf(stderr, "[serve] %s first token streamed at %.0fms\n", request_id, now_ms() - t_request);
+                    }
                     if (sse_send_delta(client_fd, request_id, tok_str) < 0) {
                         fprintf(stderr, "[serve] %s client disconnected, stopping generation\n", request_id);
                         client_alive = 0;
@@ -6875,7 +6917,7 @@ static void serve_loop(
                 next_token = cpu_argmax(logits, cfg.vocab_size);
 
                 // Optional light keepalive every 32 tokens
-                if ((gen_count & 31) == 0) {
+                if (stream_response && ((gen_count & 31) == 0)) {
                     if (sse_send_keepalive(client_fd) < 0) {
                         fprintf(stderr, "[serve] %s client disconnected during keepalive\n", request_id);
                         client_alive = 0;
@@ -6884,8 +6926,103 @@ static void serve_loop(
                 }
             }
 
-            if (client_alive) {
-                sse_send_done(client_fd, request_id);
+            fprintf(stderr, "[serve] %s responding as %s\n", request_id, stream_response ? "stream=true (SSE)" : "stream=false (JSON)");
+            if (stream_response) {
+                if (client_alive) {
+                    sse_send_done(client_fd, request_id);
+                }
+            } else {
+                // Return one OpenAI-compatible non-streaming JSON response.
+                char *escaped = malloc((size_t)gen_resp_len * 2 + 64);
+                if (!escaped) {
+                    http_write_str(client_fd,
+                        "HTTP/1.1 500 Internal Server Error\r\n"
+                        "Content-Type: application/json\r\n"
+                        "Access-Control-Allow-Origin: *\r\n"
+                        "Connection: close\r\n"
+                        "\r\n"
+                        "{\"error\":\"allocation failed\"}\n");
+                    client_alive = 0;
+                } else {
+                    char *w = escaped;
+                    for (int i = 0; i < gen_resp_len && w < escaped + (size_t)gen_resp_len * 2 + 56; i++) {
+                        char ch = gen_response[i];
+                        switch (ch) {
+                            case '"':  *w++ = '\\'; *w++ = '"'; break;
+                            case '\\': *w++ = '\\'; *w++ = '\\'; break;
+                            case '\n': *w++ = '\\'; *w++ = 'n'; break;
+                            case '\r': *w++ = '\\'; *w++ = 'r'; break;
+                            case '\t': *w++ = '\\'; *w++ = 't'; break;
+                            default:   *w++ = ch; break;
+                        }
+                    }
+                    *w = '\0';
+
+                    size_t body_cap = (size_t)(w - escaped) + 512;
+                    char *resp = malloc(body_cap);
+                    if (!resp) {
+                        http_write_str(client_fd,
+                            "HTTP/1.1 500 Internal Server Error\r\n"
+                            "Content-Type: application/json\r\n"
+                            "Access-Control-Allow-Origin: *\r\n"
+                            "Connection: close\r\n"
+                            "\r\n"
+                            "{\"error\":\"allocation failed\"}\n");
+                        client_alive = 0;
+                    } else {
+                        int body_len = snprintf(resp, body_cap,
+                            "{\"id\":\"%s\",\"object\":\"chat.completion\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"%s\"},\"finish_reason\":\"stop\"}],\"model\":\"qwen3.5-35b-a3b\"}",
+                            request_id, escaped);
+                        if (body_len < 0) {
+                            http_write_str(client_fd,
+                                "HTTP/1.1 500 Internal Server Error\r\n"
+                                "Content-Type: application/json\r\n"
+                                "Access-Control-Allow-Origin: *\r\n"
+                                "Connection: close\r\n"
+                                "\r\n"
+                                "{\"error\":\"encoding failed\"}\n");
+                            client_alive = 0;
+                        } else {
+                            size_t full_cap = (size_t)body_len + 256;
+                            char *full_resp = malloc(full_cap);
+                            if (!full_resp) {
+                                http_write_str(client_fd,
+                                    "HTTP/1.1 500 Internal Server Error\r\n"
+                                    "Content-Type: application/json\r\n"
+                                    "Access-Control-Allow-Origin: *\r\n"
+                                    "Connection: close\r\n"
+                                    "\r\n"
+                                    "{\"error\":\"allocation failed\"}\n");
+                                client_alive = 0;
+                            } else {
+                                int full_len = snprintf(full_resp, full_cap,
+                                    "HTTP/1.1 200 OK\r\n"
+                                    "Content-Type: application/json\r\n"
+                                    "Access-Control-Allow-Origin: *\r\n"
+                                    "Connection: close\r\n"
+                                    "Content-Length: %d\r\n"
+                                    "\r\n"
+                                    "%s",
+                                    body_len, resp);
+                                if (full_len < 0) {
+                                    http_write_str(client_fd,
+                                        "HTTP/1.1 500 Internal Server Error\r\n"
+                                        "Content-Type: application/json\r\n"
+                                        "Access-Control-Allow-Origin: *\r\n"
+                                        "Connection: close\r\n"
+                                        "\r\n"
+                                        "{\"error\":\"encoding failed\"}\n");
+                                    client_alive = 0;
+                                } else {
+                                    http_write_str(client_fd, full_resp);
+                                }
+                                free(full_resp);
+                            }
+                        }
+                        free(resp);
+                    }
+                    free(escaped);
+                }
             }
 
             // ---- Save session state ----
