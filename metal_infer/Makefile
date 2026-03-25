@@ -1,13 +1,11 @@
-# Makefile for metal_infer — Pure C/Metal MoE inference engine
+# Makefile for metal_infer — Pure C/Metal inference engine
 #
 # Targets:
 #   make          — build metal_infer binary
 #   make run      — single expert forward pass
 #   make verify   — verify Metal vs CPU reference
 #   make bench    — benchmark single expert (10 iterations)
-#   make moe      — full MoE forward pass (K experts, single layer)
-#   make moebench — benchmark MoE (10 iterations)
-#   make full     — full 60-layer MoE forward pass (K=4)
+#   make full     — full 60-layer forward pass
 #   make fullbench — benchmark full 60-layer forward (3 iterations)
 #   make chat     — build interactive chat TUI
 #   make clean    — remove build artifacts
@@ -38,7 +36,7 @@ INFER_SRC = infer.m
 CHAT_TARGET = chat
 CHAT_SRC = chat.m
 
-.PHONY: all clean run verify bench moe moebench full fullbench fast metallib infer infer-run chat-run build-chat
+.PHONY: all clean run verify bench full fullbench fast metallib infer infer-run chat-run build-chat
 
 all: $(TARGET) $(INFER_TARGET)
 
@@ -79,17 +77,11 @@ fast: $(TARGET)
 bench: $(TARGET)
 	./$(TARGET) --layer 0 --expert 0 --fast --benchmark
 
-moe: $(TARGET)
-	./$(TARGET) --layer 0 --fast --moe
-
-moebench: $(TARGET)
-	./$(TARGET) --layer 0 --fast --moe --benchmark
-
 full: $(TARGET)
-	./$(TARGET) --fast --full --k 4
+	./$(TARGET) --fast --full
 
 fullbench: $(TARGET)
-	./$(TARGET) --fast --full --k 4 --benchmark
+	./$(TARGET) --fast --full --benchmark
 
 # Inference engine targets
 build-infer: $(INFER_TARGET)
