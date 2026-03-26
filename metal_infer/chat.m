@@ -77,13 +77,45 @@ static void session_save_turn(const char *session_id, const char *role, const ch
     session_path(session_id, path, sizeof(path));
     FILE *f = fopen(path, "a");
     if (!f) return;
-    char escaped[MAX_RESPONSE * 2];
-    json_escape(content, escaped, sizeof(escaped));
+    // Heap-allocate the escape buffer — content can be up to MAX_RESPONSE,
+    // and escaped needs 2x space. Stack allocation of 2MB would risk overflow.
+    char *escaped = malloc(MAX_RESPONSE * 2);
+    if (!escaped) { fclose(f); return; }
+    json_escape(content, escaped, MAX_RESPONSE * 2);
     fprintf(f, "{\"role\":\"%s\",\"content\":\"%s\"}\n", role, escaped);
+    free(escaped);
     fclose(f);
 }
 
+// Max recent turn-pairs (user+assistant) to include in context.
+// Keeps HTTP payloads small for long conversations.
+#define MAX_CONTEXT_TURNS 20
+
+// Decode a session-file JSON line's content field into content[], return length.
+static int decode_content(const char *content_start, char *content, int maxlen) {
+    int ci = 0;
+    for (int i = 0; content_start[i] && ci < maxlen - 1; i++) {
+        if (content_start[i] == '"' && (i == 0 || content_start[i-1] != '\\')) break;
+        if (content_start[i] == '\\' && content_start[i+1]) {
+            i++;
+            switch (content_start[i]) {
+                case 'n': content[ci++] = '\n'; break;
+                case 'r': content[ci++] = '\r'; break;
+                case 't': content[ci++] = '\t'; break;
+                case '"': content[ci++] = '"'; break;
+                case '\\': content[ci++] = '\\'; break;
+                default: content[ci++] = content_start[i]; break;
+            }
+        } else {
+            content[ci++] = content_start[i];
+        }
+    }
+    content[ci] = 0;
+    return ci;
+}
+
 // Build OpenAI-style messages JSON from the saved session file.
+// Emits only the last MAX_CONTEXT_TURNS turn-pairs to cap HTTP payload size.
 // Returns number of bytes written to buf.
 static int session_build_messages_json(const char *session_id, char *buf, size_t bufsize) {
     char path[1024];
@@ -100,21 +132,56 @@ static int session_build_messages_json(const char *session_id, char *buf, size_t
         return n;
     }
 
+    // Pass 1: record file position of each valid message line.
+    // Ring buffer of positions — keep at most MAX_CONTEXT_TURNS*2 messages.
+    const int max_msgs = MAX_CONTEXT_TURNS * 2;
+    long *positions = malloc(max_msgs * sizeof(long));
+    if (!positions) { fclose(f); buf[0]='['; buf[1]=']'; buf[2]=0; return 2; }
+
+    int pos_count = 0;       // total valid messages seen
+    int pos_head = 0;        // ring head (oldest kept position)
+    char hdr[128];           // small scratch to check role+content presence
+    long cur_pos = ftell(f);
+    while (fgets(hdr, sizeof(hdr), f)) {
+        // peek: does this line have both "role" and "content"?
+        if (strstr(hdr, "\"role\":\"") && strstr(hdr, "\"content\":\"")) {
+            positions[pos_count % max_msgs] = cur_pos;
+            pos_count++;
+        }
+        // consume remainder of (potentially long) line
+        if (!strchr(hdr, '\n')) {
+            int c;
+            while ((c = fgetc(f)) != '\n' && c != EOF) {}
+        }
+        cur_pos = ftell(f);
+    }
+
+    // Determine which ring slot is the start of the window we'll emit.
+    int skip = (pos_count > max_msgs) ? 0 : 0;  // ring is already trimmed
+    int emit_count = (pos_count < max_msgs) ? pos_count : max_msgs;
+    // oldest position in ring: if pos_count > max_msgs, head wrapped
+    int ring_start = (pos_count > max_msgs) ? (pos_count % max_msgs) : 0;
+
     char *line = malloc(MAX_RESPONSE);
-    if (!line) { fclose(f); buf[0] = '['; buf[1] = ']'; buf[2] = 0; return 2; }
     char *content = malloc(MAX_RESPONSE);
     char *escaped = malloc(MAX_RESPONSE * 2);
-    if (!content || !escaped) {
-        free(line);
+    if (!line || !content || !escaped) {
+        free(positions);
+        if (line) free(line);
         if (content) free(content);
         if (escaped) free(escaped);
         fclose(f);
-        buf[0] = '['; buf[1] = ']'; buf[2] = 0;
+        buf[0]='['; buf[1]=']'; buf[2]=0;
         return 2;
     }
 
     int first = 1;
-    while (fgets(line, MAX_RESPONSE, f)) {
+    (void)skip;
+    for (int i = 0; i < emit_count; i++) {
+        int slot = (ring_start + i) % max_msgs;
+        fseek(f, positions[slot], SEEK_SET);
+        if (!fgets(line, MAX_RESPONSE, f)) continue;
+
         char *role_start = strstr(line, "\"role\":\"");
         char *content_start = strstr(line, "\"content\":\"");
         if (!role_start || !content_start) continue;
@@ -125,45 +192,19 @@ static int session_build_messages_json(const char *session_id, char *buf, size_t
         role[ri] = 0;
 
         content_start += 11;
-        int ci = 0;
-        for (int i = 0; content_start[i] && ci < MAX_RESPONSE - 1; i++) {
-            if (content_start[i] == '"' && (i == 0 || content_start[i-1] != '\\')) break;
-            if (content_start[i] == '\\' && content_start[i+1]) {
-                i++;
-                switch (content_start[i]) {
-                    case 'n': content[ci++] = '\n'; break;
-                    case 'r': content[ci++] = '\r'; break;
-                    case 't': content[ci++] = '\t'; break;
-                    case '"': content[ci++] = '"'; break;
-                    case '\\': content[ci++] = '\\'; break;
-                    default: content[ci++] = content_start[i]; break;
-                }
-            } else {
-                content[ci++] = content_start[i];
-            }
-        }
-        content[ci] = 0;
-
+        decode_content(content_start, content, MAX_RESPONSE);
         json_escape(content, escaped, MAX_RESPONSE * 2);
 
         int wrote = snprintf(buf + n, bufsize - n,
                              "%s{\"role\":\"%s\",\"content\":\"%s\"}",
                              first ? "" : ",", role, escaped);
-        if (wrote < 0 || (size_t)wrote >= bufsize - n) {
-            fclose(f);
-            free(line);
-            free(content);
-            free(escaped);
-            if (n < (int)bufsize - 1) {
-                buf[n++] = ']';
-                buf[n] = 0;
-            }
-            return n;
-        }
+        if (wrote < 0 || (size_t)wrote >= bufsize - n) break;
         n += wrote;
         first = 0;
     }
+
     fclose(f);
+    free(positions);
     free(line);
     free(content);
     free(escaped);
@@ -184,8 +225,16 @@ static int session_load(const char *session_id) {
 
     printf("[resuming session %s]\n\n", session_id);
     int turns = 0;
-    char line[MAX_RESPONSE];
-    while (fgets(line, sizeof(line), f)) {
+    // Heap-allocate line and content buffers — 1MB each on stack would risk overflow.
+    char *line = malloc(MAX_RESPONSE);
+    char *content = malloc(MAX_RESPONSE);
+    if (!line || !content) {
+        if (line) free(line);
+        if (content) free(content);
+        fclose(f);
+        return 0;
+    }
+    while (fgets(line, MAX_RESPONSE, f)) {
         // Simple parsing: find role and content
         char *role_start = strstr(line, "\"role\":\"");
         char *content_start = strstr(line, "\"content\":\"");
@@ -198,7 +247,7 @@ static int session_load(const char *session_id) {
 
         content_start += 11;
         // Decode the content (unescape)
-        char content[MAX_RESPONSE]; int ci = 0;
+        int ci = 0;
         for (int i = 0; content_start[i] && ci < MAX_RESPONSE - 1; i++) {
             // Stop at closing quote (not escaped)
             if (content_start[i] == '"' && (i == 0 || content_start[i-1] != '\\')) break;
@@ -225,6 +274,8 @@ static int session_load(const char *session_id) {
         turns++;
     }
     fclose(f);
+    free(line);
+    free(content);
     if (turns > 0) printf("[%d turns loaded]\n\n", turns);
     return turns;
 }
@@ -310,9 +361,12 @@ static int send_chat_request(int port, const char *user_message, int max_tokens,
             "[{\"role\":\"user\",\"content\":\"%s\"}]", escaped);
     }
 
+    // Include session_id so the server can use KV cache continuation instead of
+    // restoring from the system prompt snapshot on every turn. Without this,
+    // the model loses all conversation context between turns.
     int body_len = snprintf(body, MAX_RESPONSE * 2,
-        "{\"messages\":%s,\"max_tokens\":%d,\"stream\":true}",
-        messages_json, max_tokens);
+        "{\"messages\":%s,\"max_tokens\":%d,\"stream\":true,\"session_id\":\"%s\"}",
+        messages_json, max_tokens, session_id);
 
     int req_len = snprintf(request, MAX_RESPONSE * 2,
         "POST /v1/chat/completions HTTP/1.1\r\n"
@@ -520,6 +574,13 @@ static void md_print(const char *text) {
     }
 }
 
+// Drain a socket response silently (used for warmup requests)
+static void drain_response(int sock) {
+    char buf[4096];
+    while (recv(sock, buf, sizeof(buf), 0) > 0) {}
+    close(sock);
+}
+
 // Stream SSE response, accumulate text, return malloc'd response string
 static char *stream_response(int sock, int show_thinking) {
     FILE *stream = fdopen(sock, "r");
@@ -665,6 +726,15 @@ int main(int argc, char **argv) {
         return 1;
     }
     close(sock);
+
+    // Warmup: send a silent request to load expert data into OS page cache.
+    // Without this, the first user query runs cold (SSD-limited, ~4-6 tok/s).
+    // After warmup, frequently-used experts are cached in RAM (~13+ tok/s).
+    printf("Warming up expert cache...");
+    fflush(stdout);
+    int warmup_sock = send_chat_request(port, "hi", 20, "warmup-probe");
+    if (warmup_sock >= 0) drain_response(warmup_sock);
+    printf(" done.\n");
 
     // Resume: load and display previous conversation
     if (resume_id) {

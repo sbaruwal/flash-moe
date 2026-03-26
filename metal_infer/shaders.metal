@@ -245,8 +245,12 @@ kernel void fused_gate_up_swiglu(
 //   - Each thread processes 1024/32 = 32 input elements = 4 uint32 packed words
 //     = 1 uint4 load per thread per row
 
-// Number of output rows per threadgroup = number of SIMD groups (256/32 = 8)
-#define ROWS_PER_TG 8
+// Number of output rows per threadgroup = number of SIMD groups.
+// M4 Air (10-core GPU): 32KB threadgroup memory / 16KB per TG = 2 TGs/core.
+// ROWS_PER_TG=16 → 512 threads/TG → 2 TGs × 512 = 1024 threads/core (100% occupancy).
+// ROWS_PER_TG=8  → 256 threads/TG → 2 TGs × 256 = 512  threads/core (50% occupancy).
+// Cooperative load stride must equal ROWS_PER_TG * 32 (SIMD width).
+#define ROWS_PER_TG 16
 
 kernel void dequant_matvec_4bit_v3(
     device const uint32_t* W_packed   [[buffer(0)]],  // [out_dim, in_dim/8]
@@ -273,11 +277,11 @@ kernel void dequant_matvec_4bit_v3(
     // This is well within the 32KB threadgroup memory limit on M3
     threadgroup float x_shared[4096];
 
-    // Cooperative load: 256 threads load 4096 floats (16 per thread)
+    // Cooperative load: ROWS_PER_TG*32 threads load up to 4096 floats.
     // ALL threads must participate in this load + barrier, even if their
     // row is out of bounds. Early return before the barrier causes only
     // partial loading of x_shared, corrupting results for valid rows.
-    for (uint i = lid; i < in_dim; i += 256) {
+    for (uint i = lid; i < in_dim; i += (ROWS_PER_TG * 32)) {
         x_shared[i] = x[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -444,7 +448,7 @@ kernel void dequant_matvec_2bit(
     uint num_groups  = in_dim / group_size;
 
     threadgroup float x_shared[4096];
-    for (uint i = lid; i < in_dim; i += 256) {
+    for (uint i = lid; i < in_dim; i += (ROWS_PER_TG * 32)) {
         x_shared[i] = x[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -623,7 +627,7 @@ kernel void dequant_matvec_4bit_batched(
     // Cache this expert's input vector
     threadgroup float x_shared[4096];
     device const float* x_k = x_inputs + expert_k * in_dim;
-    for (uint i = lid; i < in_dim; i += 256) {
+    for (uint i = lid; i < in_dim; i += (ROWS_PER_TG * 32)) {
         x_shared[i] = x_k[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);

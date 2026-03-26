@@ -1,5 +1,5 @@
 /*
- * main.m — Pure C/Metal 4-bit dequantized MoE expert computation engine
+ * main.m — Pure C/Metal 4-bit dequantized expert computation engine
  *
  * Standalone benchmark of 4-bit dequant matvec via Metal compute shaders.
  * Loads expert weights from packed binary files, runs the Metal shader, verifies output.
@@ -7,22 +7,21 @@
  * Supports single-layer mode (original) and full 60-layer forward pass (--full).
  *
  * This is the foundation for a full llama.cpp-style inference engine for
- * Qwen3.5-397B-A17B running on Apple Silicon with SSD-streamed expert weights.
+ * Qwen3.5-9B-4bit running on Apple Silicon with SSD-streamed weights.
  *
  * Build: make
  * Run:   ./metal_infer [--layer N] [--expert E] [--benchmark]
- *        ./metal_infer --model <path> --full --k 4 --benchmark
+ *        ./metal_infer --model <path> --full --benchmark
  *
  * What it does:
  *   1. Creates Metal device, command queue, loads compute shaders
- *   2. Opens packed expert files (one per layer, or all 60 for --full)
- *   3. pread()s expert weights into Metal shared buffers (8 pthreads parallel I/O)
- *   4. Runs the full MoE expert forward pass per layer:
+ *   2. Opens packed layer files (one per layer, or all for --full)
+ *   3. pread()s weights into Metal shared buffers (8 pthreads parallel I/O)
+ *   4. Runs the full expert forward pass per layer:
  *      - gate_proj matvec (4096 -> 1024)
  *      - up_proj matvec (4096 -> 1024)
  *      - SwiGLU activation
  *      - down_proj matvec (1024 -> 4096)
- *      - weighted_sum to combine K experts
  *   5. In --full mode: pipelines I/O with compute via double buffering
  *   6. Reports timing and throughput
  */
@@ -78,7 +77,7 @@
 #define EXPERT_SIZE      7077888   // Total bytes per expert
 
 // Default model path
-#define MODEL_PATH "/Users/sbaruwal/.cache/huggingface/hub/models--mlx-community--Qwen3.5-35B-A3B-4bit/snapshots/1e20fd8d42056f870933bf98ca6211024744f7ec"
+#define MODEL_PATH "/Users/sbaruwal/.cache/huggingface/hub/models--mlx-community--Qwen3.5-9B-MLX-4bit/snapshots/938d8919941c6e7efd3c7150eff7fe9d12afa631"
 
 // ============================================================================
 // Timing helper
@@ -166,8 +165,6 @@ static void cpu_swiglu(const float *gate, const float *up, float *out, uint32_t 
 // V3 shader: 8 rows per threadgroup (256 threads, 8 SIMD groups of 32)
 #define ROWS_PER_TG 8
 
-// Max experts in fused MoE path
-#define MAX_K_FUSED 16
 
 typedef struct {
     id<MTLDevice>              device;
@@ -626,323 +623,6 @@ static ExpertTiming run_expert_forward_fast(
 
     double t_compute_end = now_ms();
     timing.compute_ms = t_compute_end - t_compute_start;
-    timing.total_ms = now_ms() - t0;
-
-    return timing;
-}
-
-// ============================================================================
-// Run full MoE: K experts, weighted combination
-// ============================================================================
-
-typedef struct {
-    double io_ms;
-    double compute_ms;
-    double combine_ms;
-    double total_ms;
-    size_t io_bytes;
-} MoETiming;
-
-// ============================================================================
-// V3 encode helpers: encode dispatches into an EXISTING command encoder
-// ============================================================================
-
-static void encode_matvec_v3(
-    MetalContext *ctx,
-    id<MTLComputeCommandEncoder> enc,
-    id<MTLBuffer> W_packed,  NSUInteger w_offset,
-    id<MTLBuffer> scales,    NSUInteger s_offset,
-    id<MTLBuffer> biases,    NSUInteger b_offset,
-    id<MTLBuffer> x,         NSUInteger x_offset,
-    id<MTLBuffer> out,       NSUInteger o_offset,
-    uint32_t out_dim,
-    uint32_t in_dim,
-    uint32_t group_size
-) {
-    [enc setComputePipelineState:ctx->matvec_v3];
-    [enc setBuffer:W_packed offset:w_offset atIndex:0];
-    [enc setBuffer:scales   offset:s_offset atIndex:1];
-    [enc setBuffer:biases   offset:b_offset atIndex:2];
-    [enc setBuffer:x        offset:x_offset atIndex:3];
-    [enc setBuffer:out      offset:o_offset atIndex:4];
-    [enc setBytes:&out_dim    length:sizeof(uint32_t) atIndex:5];
-    [enc setBytes:&in_dim     length:sizeof(uint32_t) atIndex:6];
-    [enc setBytes:&group_size length:sizeof(uint32_t) atIndex:7];
-
-    uint32_t num_tgs = (out_dim + ROWS_PER_TG - 1) / ROWS_PER_TG;
-    [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-}
-
-static void encode_swiglu_v(
-    MetalContext *ctx,
-    id<MTLComputeCommandEncoder> enc,
-    id<MTLBuffer> gate, NSUInteger gate_offset,
-    id<MTLBuffer> up,   NSUInteger up_offset,
-    id<MTLBuffer> out,  NSUInteger out_offset,
-    uint32_t dim
-) {
-    // Use vec4 if available and dim is aligned
-    if (ctx->swiglu_vec4 && (dim % 4 == 0)) {
-        [enc setComputePipelineState:ctx->swiglu_vec4];
-        [enc setBuffer:gate offset:gate_offset atIndex:0];
-        [enc setBuffer:up   offset:up_offset   atIndex:1];
-        [enc setBuffer:out  offset:out_offset  atIndex:2];
-        [enc setBytes:&dim length:sizeof(uint32_t) atIndex:3];
-        uint32_t vec_dim = dim / 4;
-        uint32_t num_tgs = (vec_dim + 255) / 256;
-        [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    } else {
-        [enc setComputePipelineState:ctx->swiglu];
-        [enc setBuffer:gate offset:gate_offset atIndex:0];
-        [enc setBuffer:up   offset:up_offset   atIndex:1];
-        [enc setBuffer:out  offset:out_offset  atIndex:2];
-        [enc setBytes:&dim length:sizeof(uint32_t) atIndex:3];
-        uint32_t num_tgs = (dim + 255) / 256;
-        [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-    }
-}
-
-// ============================================================================
-// FUSED MoE forward: parallel I/O + single command buffer for ALL K experts
-// ============================================================================
-//
-// 1. Parallel pread: K pthreads load all K expert weights simultaneously
-// 2. Single command buffer with phased encoders:
-//    Phase 1: gate_proj + up_proj for ALL K experts (independent, GPU overlaps)
-//    Phase 2: SwiGLU for ALL K experts
-//    Phase 3: down_proj for ALL K experts
-//    Phase 4: blit copy + weighted_sum
-// 3. Single commit + wait
-
-typedef struct {
-    int fd;
-    void *dst;
-    size_t size;
-    off_t offset;
-    ssize_t result;
-} FusedPreadTask;
-
-static void *fused_pread_fn(void *arg) {
-    FusedPreadTask *t = (FusedPreadTask *)arg;
-    t->result = pread(t->fd, t->dst, t->size, t->offset);
-    return NULL;
-}
-
-static MoETiming run_moe_forward_fused(
-    MetalContext *ctx,
-    int packed_fd,
-    const int *expert_indices,
-    const float *expert_weights,
-    int K,
-    id<MTLBuffer> x_buf,
-    id<MTLBuffer> moe_out_buf
-) {
-    MoETiming timing = {0};
-    double t0 = now_ms();
-
-    int K_use = (K > MAX_K_FUSED) ? MAX_K_FUSED : K;
-
-    // Pre-allocate ALL buffers upfront (no per-expert allocation in hot path)
-    id<MTLBuffer> expert_bufs[MAX_K_FUSED];
-    id<MTLBuffer> gate_outs[MAX_K_FUSED];
-    id<MTLBuffer> up_outs[MAX_K_FUSED];
-    id<MTLBuffer> act_outs[MAX_K_FUSED];
-    id<MTLBuffer> expert_outs[MAX_K_FUSED];
-    for (int k = 0; k < K_use; k++) {
-        expert_bufs[k] = metal_buf_shared(ctx, EXPERT_SIZE);
-        gate_outs[k]   = metal_buf_shared(ctx, INTERMEDIATE_DIM * sizeof(float));
-        up_outs[k]     = metal_buf_shared(ctx, INTERMEDIATE_DIM * sizeof(float));
-        act_outs[k]    = metal_buf_shared(ctx, INTERMEDIATE_DIM * sizeof(float));
-        expert_outs[k] = metal_buf_shared(ctx, HIDDEN_DIM * sizeof(float));
-    }
-
-    // ---- Parallel I/O: load all K experts concurrently ----
-    double t_io_start = now_ms();
-    pthread_t io_threads[MAX_K_FUSED];
-    FusedPreadTask io_tasks[MAX_K_FUSED];
-    for (int k = 0; k < K_use; k++) {
-        io_tasks[k].fd = packed_fd;
-        io_tasks[k].dst = [expert_bufs[k] contents];
-        io_tasks[k].size = EXPERT_SIZE;
-        io_tasks[k].offset = (off_t)expert_indices[k] * EXPERT_SIZE;
-        io_tasks[k].result = 0;
-        pthread_create(&io_threads[k], NULL, fused_pread_fn, &io_tasks[k]);
-    }
-    for (int k = 0; k < K_use; k++) {
-        pthread_join(io_threads[k], NULL);
-        if (io_tasks[k].result != EXPERT_SIZE) {
-            fprintf(stderr, "ERROR: fused pread expert %d: got %zd\n",
-                    expert_indices[k], io_tasks[k].result);
-        }
-    }
-    timing.io_ms = now_ms() - t_io_start;
-    timing.io_bytes = (size_t)K_use * EXPERT_SIZE;
-
-    // ---- Single fused command buffer ----
-    uint32_t hidden = HIDDEN_DIM;
-    uint32_t inter  = INTERMEDIATE_DIM;
-    uint32_t gs     = GROUP_SIZE;
-
-    double t_compute_start = now_ms();
-    id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
-
-    // Phase 1: gate_proj + up_proj for ALL experts (independent, GPU can overlap)
-    {
-        id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
-        for (int k = 0; k < K_use; k++) {
-            encode_matvec_v3(ctx, enc,
-                expert_bufs[k], GATE_W_OFFSET,
-                expert_bufs[k], GATE_S_OFFSET,
-                expert_bufs[k], GATE_B_OFFSET,
-                x_buf, 0, gate_outs[k], 0,
-                inter, hidden, gs);
-            encode_matvec_v3(ctx, enc,
-                expert_bufs[k], UP_W_OFFSET,
-                expert_bufs[k], UP_S_OFFSET,
-                expert_bufs[k], UP_B_OFFSET,
-                x_buf, 0, up_outs[k], 0,
-                inter, hidden, gs);
-        }
-        [enc endEncoding];
-    }
-
-    // Phase 2: SwiGLU for ALL experts (depends on phase 1)
-    {
-        id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
-        for (int k = 0; k < K_use; k++) {
-            encode_swiglu_v(ctx, enc,
-                gate_outs[k], 0, up_outs[k], 0, act_outs[k], 0,
-                inter);
-        }
-        [enc endEncoding];
-    }
-
-    // Phase 3: down_proj for ALL experts (depends on phase 2)
-    {
-        id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
-        for (int k = 0; k < K_use; k++) {
-            encode_matvec_v3(ctx, enc,
-                expert_bufs[k], DOWN_W_OFFSET,
-                expert_bufs[k], DOWN_S_OFFSET,
-                expert_bufs[k], DOWN_B_OFFSET,
-                act_outs[k], 0, expert_outs[k], 0,
-                hidden, inter, gs);
-        }
-        [enc endEncoding];
-    }
-
-    // Phase 4: stack outputs via blit + weighted sum
-    {
-        id<MTLBuffer> stacked = metal_buf_shared(ctx, K_use * HIDDEN_DIM * sizeof(float));
-        id<MTLBlitCommandEncoder> blit = [cmdbuf blitCommandEncoder];
-        for (int k = 0; k < K_use; k++) {
-            [blit copyFromBuffer:expert_outs[k]
-                    sourceOffset:0
-                        toBuffer:stacked
-               destinationOffset:k * HIDDEN_DIM * sizeof(float)
-                            size:HIDDEN_DIM * sizeof(float)];
-        }
-        [blit endEncoding];
-
-        id<MTLBuffer> w_buf = metal_buf_shared(ctx, K_use * sizeof(float));
-        memcpy([w_buf contents], expert_weights, K_use * sizeof(float));
-
-        uint32_t k_val = (uint32_t)K_use;
-        uint32_t dim_val = HIDDEN_DIM;
-
-        id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
-        [enc setComputePipelineState:ctx->weighted_sum];
-        [enc setBuffer:stacked     offset:0 atIndex:0];
-        [enc setBuffer:w_buf       offset:0 atIndex:1];
-        [enc setBuffer:moe_out_buf offset:0 atIndex:2];
-        [enc setBytes:&k_val   length:sizeof(uint32_t) atIndex:3];
-        [enc setBytes:&dim_val length:sizeof(uint32_t) atIndex:4];
-        uint32_t num_tgs = (HIDDEN_DIM + 255) / 256;
-        [enc dispatchThreadgroups:MTLSizeMake(num_tgs, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-        [enc endEncoding];
-    }
-
-    [cmdbuf commit];
-    [cmdbuf waitUntilCompleted];
-
-    timing.compute_ms = now_ms() - t_compute_start;
-    timing.total_ms = now_ms() - t0;
-
-    return timing;
-}
-
-static MoETiming run_moe_forward(
-    MetalContext *ctx,
-    int packed_fd,
-    const int *expert_indices,   // [K]
-    const float *expert_weights, // [K]
-    int K,
-    id<MTLBuffer> x_buf,        // [HIDDEN_DIM] input
-    id<MTLBuffer> moe_out_buf,  // [HIDDEN_DIM] output
-    int use_fast
-) {
-    MoETiming timing = {0};
-    double t0 = now_ms();
-
-    // Pre-allocate reusable buffers for optimized path
-    id<MTLBuffer> expert_buf = metal_buf_shared(ctx, EXPERT_SIZE);
-    id<MTLBuffer> gate_out = metal_buf_shared(ctx, INTERMEDIATE_DIM * sizeof(float));
-    id<MTLBuffer> up_out   = metal_buf_shared(ctx, INTERMEDIATE_DIM * sizeof(float));
-    id<MTLBuffer> act_out  = metal_buf_shared(ctx, INTERMEDIATE_DIM * sizeof(float));
-
-    // Stacked outputs for weighted combination
-    id<MTLBuffer> stacked = metal_buf_shared(ctx, K * HIDDEN_DIM * sizeof(float));
-    id<MTLBuffer> expert_out = metal_buf_shared(ctx, HIDDEN_DIM * sizeof(float));
-
-    // Run each expert using optimized single-pread path
-    for (int k = 0; k < K; k++) {
-        ExpertTiming et = run_expert_forward_fast(ctx, packed_fd, expert_indices[k],
-                                                   expert_buf, x_buf,
-                                                   gate_out, up_out, act_out,
-                                                   expert_out, use_fast);
-        timing.io_ms += et.io_ms;
-        timing.compute_ms += et.compute_ms;
-        timing.io_bytes += et.io_bytes;
-
-        // Copy this expert's output into the stacked buffer
-        memcpy((float *)[stacked contents] + k * HIDDEN_DIM,
-               [expert_out contents],
-               HIDDEN_DIM * sizeof(float));
-    }
-
-    // Combine: out = sum(w[k] * expert_out[k])
-    double t_combine = now_ms();
-
-    // Upload weights
-    id<MTLBuffer> w_buf = metal_buf_shared(ctx, K * sizeof(float));
-    memcpy([w_buf contents], expert_weights, K * sizeof(float));
-
-    // Run weighted sum kernel
-    uint32_t k_val = (uint32_t)K;
-    uint32_t dim_val = HIDDEN_DIM;
-
-    id<MTLCommandBuffer> cmdbuf = [ctx->queue commandBuffer];
-    id<MTLComputeCommandEncoder> enc = [cmdbuf computeCommandEncoder];
-    [enc setComputePipelineState:ctx->weighted_sum];
-    [enc setBuffer:stacked    offset:0 atIndex:0];
-    [enc setBuffer:w_buf      offset:0 atIndex:1];
-    [enc setBuffer:moe_out_buf offset:0 atIndex:2];
-    [enc setBytes:&k_val   length:sizeof(uint32_t) atIndex:3];
-    [enc setBytes:&dim_val length:sizeof(uint32_t) atIndex:4];
-
-    NSUInteger tg_size = MIN(256, [ctx->weighted_sum maxTotalThreadsPerThreadgroup]);
-    MTLSize numGroups = MTLSizeMake((HIDDEN_DIM + tg_size - 1) / tg_size, 1, 1);
-    [enc dispatchThreadgroups:numGroups threadsPerThreadgroup:MTLSizeMake(tg_size, 1, 1)];
-    [enc endEncoding];
-
-    [cmdbuf commit];
-    [cmdbuf waitUntilCompleted];
-
-    timing.combine_ms = now_ms() - t_combine;
     timing.total_ms = now_ms() - t0;
 
     return timing;
@@ -1485,7 +1165,6 @@ static void print_usage(const char *prog) {
     printf("  --layer N        Layer index (default: 0)\n");
     printf("  --expert E       Expert index (default: 0)\n");
     printf("  --benchmark      Run timing benchmark (10 iterations)\n");
-    printf("  --moe            Run full MoE with K experts on one layer\n");
     printf("  --full           Run full 60-layer MoE forward pass\n");
     printf("  --k N            Number of active experts per layer (default: 4)\n");
     printf("  --verify         Verify Metal output against CPU reference\n");
@@ -1499,7 +1178,6 @@ int main(int argc, char **argv) {
         int layer_idx = 0;
         int expert_idx = 0;
         int do_benchmark = 0;
-        int do_moe = 0;
         int do_full = 0;
         int num_active_experts = 4;  // --k flag
         int do_verify = 0;
@@ -1510,7 +1188,6 @@ int main(int argc, char **argv) {
             {"layer",     required_argument, 0, 'l'},
             {"expert",    required_argument, 0, 'e'},
             {"benchmark", no_argument,       0, 'b'},
-            {"moe",       no_argument,       0, 'm'},
             {"full",      no_argument,       0, 'F'},
             {"k",         required_argument, 0, 'k'},
             {"verify",    no_argument,       0, 'v'},
@@ -1521,12 +1198,11 @@ int main(int argc, char **argv) {
         };
 
         int c;
-        while ((c = getopt_long(argc, argv, "l:e:bmFk:vfp:h", long_options, NULL)) != -1) {
+        while ((c = getopt_long(argc, argv, "l:e:bFk:vfp:h", long_options, NULL)) != -1) {
             switch (c) {
                 case 'l': layer_idx = atoi(optarg); break;
                 case 'e': expert_idx = atoi(optarg); break;
                 case 'b': do_benchmark = 1; break;
-                case 'm': do_moe = 1; break;
                 case 'F': do_full = 1; break;
                 case 'k': num_active_experts = atoi(optarg); break;
                 case 'v': do_verify = 1; break;
@@ -1555,10 +1231,9 @@ int main(int argc, char **argv) {
                    num_active_experts, shader_name,
                    do_benchmark ? "YES" : "NO");
         } else {
-            printf("Layer: %d, Expert: %d, Shader: %s, Benchmark: %s, MoE: %s, Verify: %s\n",
+            printf("Layer: %d, Expert: %d, Shader: %s, Benchmark: %s, Verify: %s\n",
                    layer_idx, expert_idx, shader_name,
                    do_benchmark ? "YES" : "NO",
-                   do_moe ? "YES" : "NO",
                    do_verify ? "YES" : "NO");
         }
 
@@ -1601,7 +1276,7 @@ int main(int argc, char **argv) {
             FullForwardTiming ft = run_full_forward(ctx, layer_fds, K, use_fast,
                                                      do_benchmark ? 0 : 1);
 
-            printf("\nFull %d-layer MoE (K=%d):\n", NUM_LAYERS, K);
+            printf("\nFull %d-layer forward (K=%d):\n", NUM_LAYERS, K);
             printf("  Total:   %.1f ms (%.2f tok/s)\n",
                    ft.total_ms, 1000.0 / ft.total_ms);
             printf("  I/O:     %.1f ms (%.1f GB/s)\n",
@@ -1678,7 +1353,7 @@ int main(int argc, char **argv) {
         id<MTLBuffer> out_buf = metal_buf_shared(ctx, HIDDEN_DIM * sizeof(float));
 
         // ========== Single expert forward ==========
-        if (!do_moe) {
+        {
             printf("\n--- Single expert forward (expert %d) ---\n", expert_idx);
 
             ExpertTiming et = run_expert_forward(ctx, packed_fd, expert_idx,
@@ -1748,94 +1423,6 @@ int main(int argc, char **argv) {
             }
         }
 
-        // ========== Full MoE forward (K experts, single layer) ==========
-        if (do_moe) {
-            int K = num_active_experts;
-            printf("\n--- Full MoE forward (%d experts, %s) ---\n",
-                   K, (use_fast >= 3) ? "FUSED v3" : "legacy");
-
-            // Simulated routing: spread across expert range
-            int moe_experts[MAX_ACTIVE_EXPERTS];
-            float moe_weights[MAX_ACTIVE_EXPERTS];
-            float wsum = 0.0f;
-            for (int k = 0; k < K; k++) {
-                moe_experts[k] = (k * (NUM_EXPERTS / K)) % NUM_EXPERTS;
-                moe_weights[k] = 1.0f / (float)(k + 1);
-                wsum += moe_weights[k];
-            }
-            for (int k = 0; k < K; k++) {
-                moe_weights[k] /= wsum;
-            }
-
-            printf("[moe] Experts: ");
-            for (int k = 0; k < K; k++) printf("%d(%.3f) ", moe_experts[k], moe_weights[k]);
-            printf("\n");
-
-            id<MTLBuffer> moe_out = metal_buf_shared(ctx, HIDDEN_DIM * sizeof(float));
-
-            // Use fused path when --fast (v3 shader)
-            MoETiming mt;
-            if (use_fast >= 3 && K <= MAX_K_FUSED) {
-                mt = run_moe_forward_fused(ctx, packed_fd, moe_experts, moe_weights, K,
-                                            x_buf, moe_out);
-            } else {
-                mt = run_moe_forward(ctx, packed_fd, moe_experts, moe_weights, K,
-                                      x_buf, moe_out, use_fast);
-            }
-
-            float *moe_data = (float *)[moe_out contents];
-            printf("[result] out[0..7] = [%.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f, %.6f]\n",
-                   moe_data[0], moe_data[1], moe_data[2], moe_data[3],
-                   moe_data[4], moe_data[5], moe_data[6], moe_data[7]);
-            printf("[timing] I/O: %.2f ms (%.1f GB/s)\n",
-                   mt.io_ms, (double)(EXPERT_SIZE * K) / (mt.io_ms * 1e6));
-            printf("[timing] Compute: %.2f ms (all %d experts)\n", mt.compute_ms, K);
-            printf("[timing] Total: %.2f ms\n", mt.total_ms);
-            printf("[timing] Experts/sec: %.0f\n", K / (mt.total_ms / 1000.0));
-            printf("[timing] Per-expert compute: %.3f ms\n", mt.compute_ms / K);
-
-            // Benchmark MoE
-            if (do_benchmark) {
-                printf("\n--- MoE Benchmark (10 iterations, %s) ---\n",
-                       (use_fast >= 3) ? "FUSED v3" : "legacy");
-                int N = 10;
-                double total_time = 0, io_time = 0, compute_time = 0;
-                for (int i = 0; i < N; i++) {
-                    MoETiming bt;
-                    if (use_fast >= 3 && K <= MAX_K_FUSED) {
-                        bt = run_moe_forward_fused(ctx, packed_fd, moe_experts, moe_weights, K,
-                                                    x_buf, moe_out);
-                    } else {
-                        bt = run_moe_forward(ctx, packed_fd, moe_experts, moe_weights, K,
-                                              x_buf, moe_out, use_fast);
-                    }
-                    total_time += bt.total_ms;
-                    io_time += bt.io_ms;
-                    compute_time += bt.compute_ms;
-                    printf("  [%d] io=%.2f compute=%.2f total=%.2f ms\n",
-                           i, bt.io_ms, bt.compute_ms, bt.total_ms);
-                }
-                printf("[bench] Average: io=%.2f ms, compute=%.2f ms, total=%.2f ms\n",
-                       io_time / N, compute_time / N, total_time / N);
-                printf("[bench] Per-expert compute: %.3f ms\n", compute_time / (N * K));
-                printf("[bench] If this were the whole token: %.1f tok/s\n",
-                       1000.0 / (total_time / N));
-
-                // Run legacy comparison if we used fused
-                if (use_fast >= 3 && K <= MAX_K_FUSED) {
-                    printf("\n--- Legacy sequential comparison (10 iter) ---\n");
-                    total_time = 0;
-                    for (int i = 0; i < N; i++) {
-                        MoETiming bt = run_moe_forward(ctx, packed_fd, moe_experts, moe_weights, K,
-                                                        x_buf, moe_out, use_fast);
-                        total_time += bt.total_ms;
-                        printf("  [%d] total=%.2f ms\n", i, bt.total_ms);
-                    }
-                    printf("[bench-legacy] Average: %.2f ms (%.1f tok/s)\n",
-                           total_time / N, 1000.0 / (total_time / N));
-                }
-            }
-        }
 
         // Cleanup
         close(packed_fd);
